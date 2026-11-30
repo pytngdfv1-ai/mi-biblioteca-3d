@@ -56,12 +56,29 @@ def mb(ruta, params):
     return None
 
 
-def buscar_artista(nombre):
-    d = mb("artist", {"query": f'artist:"{nombre}"', "limit": 5})
-    c = [a for a in (d or {}).get("artists", []) if a.get("score", 0) >= 95 and similar(a.get("name"), nombre)]
-    if not c:
-        return None
-    return {"mbid": c[0]["id"], "nombre": c[0]["name"], "ambiguo": len(c) > 1}
+_NUMS = {"1": "uno", "2": "dos", "3": "tres", "4": "cuatro", "5": "cinco", "10": "diez"}
+
+
+def _variantes(nombre):
+    v = [nombre]
+    p = nombre.split()
+    if p and p[0] in _NUMS:
+        v.append(" ".join([_NUMS[p[0]].capitalize()] + p[1:]))
+    if nombre.lower().startswith("los "):
+        v.append(nombre[4:])
+    return v
+
+
+def buscar_artista(nombre, relajado=False):
+    """relajado: acepta score >= 80 y parecido >= .75, y prueba variantes del nombre (2 -> Dos)."""
+    minimo, parecido = (80, .75) if relajado else (95, .86)
+    for n in (_variantes(nombre) if relajado else [nombre]):
+        d = mb("artist", {"query": f'artist:"{n}"', "limit": 5})
+        c = [a for a in (d or {}).get("artists", [])
+             if a.get("score", 0) >= minimo and difflib.SequenceMatcher(None, norm(a.get("name")), norm(n)).ratio() >= parecido]
+        if c:
+            return {"mbid": c[0]["id"], "nombre": c[0]["name"], "ambiguo": len(c) > 1}
+    return None
 
 
 def discos(mbid, incluir):
@@ -176,6 +193,11 @@ def run(cfg, dry):
     except Exception:
         st = {}
     st.setdefault("artistas", {})
+    try:
+        mp = f"{root}/_agente3d/artistas_manual.json"  # {"nombre del artista": "mbid"}
+        manual = {norm(k): v for k, v in json.loads(cloud.get(mp)).items()} if cloud.exists(mp) else {}
+    except Exception:
+        manual = {}
     arts = artistas(cloud, root)
     print(f"[discografía] {len(arts)} artistas")
     t0 = time.time()
@@ -186,16 +208,22 @@ def run(cfg, dry):
         e = st["artistas"].setdefault(ruta, {})
         if time.time() - t0 > limite:
             break
-        if e.get("sin"):       # no se encontró con seguridad: no se adivina
-            continue
+        hoy = time.strftime("%Y-%m-%d")
+        if e.get("sin"):       # no se encontró con seguridad: se reintenta cada 7 días con criterio más flexible
+            if str(e["sin"]) > time.strftime("%Y-%m-%d", time.localtime(time.time() - 7 * 86400)) and e["sin"] is not True:
+                continue
+            e.pop("sin")
+        if "mbid" not in e and manual.get(norm(a["nombre"])):
+            e.update({"mbid": manual[norm(a["nombre"])], "nombre": a["nombre"]})
         if "mbid" not in e:
-            info = buscar_artista(a["nombre"])
+            info = buscar_artista(a["nombre"], relajado=bool(e.get("intentado")))
+            e["intentado"] = True
             alt = None if info else discogs(a["nombre"])
             if alt:
                 e.update({"mbid": alt["mbid"], "nombre": alt["nombre"], "lista": alt["lista"], "temas": {}, "fuente": "Discogs"})
                 info = e
             if not info:
-                e["sin"] = True
+                e["sin"] = hoy
                 print("  sin coincidencia segura:", a["nombre"])
                 continue
             if info is not e:
@@ -220,6 +248,8 @@ def run(cfg, dry):
                 tocados += 1
                 print(f"  {a['nombre']}: {d['tienes']}/{d['total']}" + ("" if e["hecho"] else " (parcial)"))
     if not dry:
+        sin = sorted(arts[r]["nombre"] for r, e in st["artistas"].items() if e.get("sin") and r in arts)
+        cloud.put(f"{root}/_agente3d/sin_discografia.json", json.dumps({"artistas": sin}, ensure_ascii=False).encode(), "application/json", overwrite=True)
         cloud.put(sp, json.dumps(st, ensure_ascii=False).encode(), "application/json", overwrite=True)
         todos = []
         for ruta, a in arts.items():

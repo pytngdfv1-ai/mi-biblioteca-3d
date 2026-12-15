@@ -151,31 +151,75 @@ def artistas(cloud, root):
             if not d2 or art.startswith(("_", ".")):
                 continue
             ruta = f"{root}/{lang}/{art}"
-            albs = {a for a, d3 in cloud.list(ruta) if d3 and not a.startswith(("_", "."))}
-            out[ruta] = {"nombre": art.strip(), "albums": albs}
+            items = cloud.list(ruta)
+            albs = {a for a, d3 in items if d3 and not a.startswith(("_", "."))}
+            sueltos = sorted(_titulo_suelto(a, art) for a, d3 in items if not d3 and a.lower().endswith(AUDIO) and not a.startswith(("_", ".")))
+            cont = {}
+            for al in albs:   # temas que hay dentro de cada carpeta de álbum (completo o no)
+                try:
+                    cont[al] = [_titulo_suelto(f, art) for f, d4 in cloud.list(f"{ruta}/{al}")
+                                if not d4 and f.lower().endswith(AUDIO) and not f.startswith(("_", "."))]
+                except Exception:
+                    cont[al] = []
+            out[ruta] = {"nombre": art.strip(), "albums": albs, "sueltos": sueltos, "contenido": cont}
     return out
+
+
+AUDIO = (".mp3", ".flac", ".m4a", ".mp4", ".wav", ".ogg", ".opus", ".aac", ".wma")
+
+
+def _titulo_suelto(f, artista):
+    """Título de un tema suelto (archivo directo en la carpeta del artista), sin número ni «Artista - »."""
+    b = f.rsplit(".", 1)[0]
+    b = re.sub(r"^\s*\d{1,3}\s*[-.)_]*\s*", "", b)
+    if " - " in b:
+        x, y = b.split(" - ", 1)
+        if similar(x, artista):
+            b = y
+        elif similar(y, artista):
+            b = x
+    return re.sub(r"\s+", " ", b).strip()
 
 
 def _limpio(a):
     return re.sub(r"^\s*(\(?\d{4}\)?\s*[-–.]\s*)", "", a).strip()
 
 
-def armar(nombre, info, lista, tem, mis):
+def armar(nombre, info, lista, tem, mis, sueltos=(), contenido=None):
+    contenido = contenido or {}
     mis_n = [_limpio(a) for a in mis]
     albumes = []
+    usados = set()
     for g in lista:
         tengo = any(similar(g["titulo"], a) for a in mis_n)
-        albumes.append({"titulo": g["titulo"], "año": g["año"], "tipo": g["tipo"], "tengo": tengo, "temas": tem.get(g["id"], [])})
-    return {"artista": info["nombre"] or nombre, "mbid": info["mbid"], "fuente": "MusicBrainz",
+        temas_g = tem.get(g["id"], [])
+        # temas sueltos que pertenecen a este álbum (aunque no tengas el disco completo)
+        ts = sorted({t for t in temas_g for s in sueltos if similar(t, s)})
+        usados.update(s for s in sueltos for t in temas_g if similar(t, s))
+        a = {"titulo": g["titulo"], "año": g["año"], "tipo": g["tipo"], "tengo": tengo, "temas": temas_g}
+        if ts and not tengo:
+            a["temas_sueltos"] = ts
+        if tengo and temas_g:
+            mios = []
+            for al, tl in contenido.items():
+                if similar(g["titulo"], _limpio(al)):
+                    mios += tl
+            tt = [t for t in temas_g if any(similar(t, m) for m in mios)]
+            a["temas_tengo"] = tt
+            if len(mios) < len(temas_g) and len(tt) < len(temas_g):
+                a["parcial"] = True      # tienes el álbum solo en parte: temas sueltos dentro de su carpeta
+        albumes.append(a)
+    return {"sueltos": list(sueltos), "sueltos_sin_album": [s for s in sueltos if s not in usados],
+            **{"artista": info["nombre"] or nombre, "mbid": info["mbid"], "fuente": "MusicBrainz",
             "actualizado": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),
-            "tienes": sum(a["tengo"] for a in albumes), "total": len(albumes), "albumes": albumes}
+            "tienes": sum(a["tengo"] for a in albumes), "total": len(albumes), "albumes": albumes}}
 
 
 def a_md(d):
     L = [f"# Discografía: {d['artista']}", "", f"Tienes {d['tienes']} de {d['total']} (✓ lo tienes · ✗ te falta). Fuente: MusicBrainz, {d['actualizado']}.", ""]
     for a in d["albumes"]:
-        L.append(f"## {'✓' if a['tengo'] else '✗'} {a['titulo']}" + (f" ({a['año']})" if a["año"] else "") + f" · {a['tipo']}")
-        L += [f"{i}. {t}" for i, t in enumerate(a["temas"], 1)]
+        L.append(f"## {('◐' if a.get('parcial') else '✓') if a['tengo'] else '✗'} {a['titulo']}" + (f" ({a['año']})" if a["año"] else "") + f" · {a['tipo']}")
+        L += [f"{i}. {t}" + (" ✓" if t in a.get("temas_sueltos", []) + a.get("temas_tengo", []) else "") for i, t in enumerate(a["temas"], 1)]
         L.append("")
     return "\n".join(L)
 
@@ -238,8 +282,8 @@ def run(cfg, dry):
                 break
             e["temas"][g["id"]] = temas(g["id"]) if not str(g["id"]).startswith("d") else []
         e["hecho"] = all(g["id"] in e["temas"] for g in e["lista"])
-        d = armar(a["nombre"], e, e["lista"], e["temas"], a["albums"])
-        huella = hashlib.sha1(json.dumps([x["tengo"] for x in d["albumes"]] + [len(e["temas"])]).encode()).hexdigest()
+        d = armar(a["nombre"], e, e["lista"], e["temas"], a["albums"], a.get("sueltos", []), a.get("contenido"))
+        huella = hashlib.sha1(json.dumps([x["tengo"] for x in d["albumes"]] + [len(e["temas"]), a.get("sueltos", []), a.get("contenido")]).encode()).hexdigest()
         if huella != e.get("huella") and not dry:
             ok1 = cloud.put(f"{ruta}/discografia.json", json.dumps(d, ensure_ascii=False, indent=1).encode(), "application/json", overwrite=True)
             ok2 = cloud.put(f"{ruta}/discografia.md", a_md(d).encode("utf-8"), "text/markdown", overwrite=True)
@@ -256,7 +300,7 @@ def run(cfg, dry):
             e = st["artistas"].get(ruta) or {}
             if not e.get("lista"):
                 continue
-            d = armar(a["nombre"], e, e["lista"], e.get("temas", {}), a["albums"])
+            d = armar(a["nombre"], e, e["lista"], e.get("temas", {}), a["albums"], a.get("sueltos", []), a.get("contenido"))
             d["parcial"] = not e.get("hecho", False)
             d.pop("mbid", None)
             todos.append(d)

@@ -34,6 +34,7 @@ CASSETTE = re.compile(r"^cassette\.", re.I)
 SINGLES = re.compile(r"(sueltos?|singles?)", re.I)
 AG = "_agente3d"
 VERSION = "2"            # súbela para rehacer todo (cambió el diseño de los objetos)
+GAL = {}                 # ruta del álbum -> entrada para galeria3d.json (la app la usa para descargar)
 MAX_DEPTH = 6
 MAX_SINGLE_TRACKS = 3
 FRAMES, COLS = 16, 4
@@ -140,6 +141,34 @@ def _buscar_trasera(cloud, path, artista, titulo, estado_cov):
     return None
 
 
+def _entrada(artista, album, single, man):
+    """Lo mínimo que la app necesita para bajar los objetos de un álbum."""
+    return {"artista": artista, "album": album, "tipo": "suelto" if single else "album", "huella": man.get("huella"),
+            "cuadros": man.get("cuadros", FRAMES), "columnas": man.get("columnas", COLS), "objetos": man.get("objetos", {}),
+            "trasera_generada": bool(man.get("trasera_generada"))}
+
+
+def galeria(cloud, out, root, res, albums):
+    """Índice único _agente3d/galeria3d.json: la app lo lee al abrir y descarga/actualiza/borra lo que cambió."""
+    ruta = f"{AG}/galeria3d.json"
+    try:
+        antes = {i["id"]: i for i in json.loads(cloud.get(ruta)).get("items", [])} if cloud.exists(ruta) else {}
+    except Exception:
+        antes = {}
+    existentes = {p[len(root):].strip("/") for p, _ in albums}
+    items = []
+    for rel in sorted(existentes):
+        p = f"{root}/{rel}"
+        e = GAL.get(p)
+        if e:
+            items.append({"id": rel, "dir": rel, **e})
+        elif rel in antes and res.get(rel, ("", ""))[0] in ("pendiente", "error"):
+            items.append(antes[rel])           # no se procesó ahora: conservar lo anterior
+    doc = {"version": 1, "generado": now().isoformat(), "total": len(items), "items": items}
+    out.put(ruta, json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode(), "application/json")
+    print(f"Índice de galería: {len(items)} álbumes")
+
+
 def hacer_album(r, out, cloud, path, files, root, st):
     """Devuelve (estado, detalle). estado: hecho | salta | espera | error | sin_portada"""
     artista, album = names(path, root)
@@ -187,6 +216,7 @@ def hacer_album(r, out, cloud, path, files, root, st):
         try:
             old = json.loads(cloud.get(man_path))
             if old.get("huella") == huella:
+                GAL[path] = _entrada(artista, album, single, old)
                 espera = (not tiene_back and not single)
                 return ("espera" if espera else "salta"), "ya estaba hecho"
         except Exception:
@@ -212,6 +242,7 @@ def hacer_album(r, out, cloud, path, files, root, st):
             out.put(f"{path}/{nombre}", webp(sh), "image/webp")
             manifest["objetos"].setdefault("cassette" if obj == "k7" else obj, {})[estado] = nombre
     out.put(man_path, json.dumps(manifest, ensure_ascii=False, indent=1).encode(), "application/json")
+    GAL[path] = _entrada(artista, album, single, manifest)
     espera = (not tiene_back and not single)
     return ("espera" if espera else "hecho"), ", ".join(objetos) + f" · {len(audio)} temas" + (" · suelto" if single else "") + (" · con contraportada" if tiene_back else "")
 
@@ -275,6 +306,10 @@ def run_cloud(cfg, maxn, dry, r):
     md = informe(res, len(albums), t0)
     out.put(estado_p, json.dumps(estado, ensure_ascii=False, indent=1).encode(), "application/json")
     out.put(f"{AG}/objetos.md", md.encode("utf-8"), "text/markdown")
+    try:
+        galeria(cloud, out, root, res, albums)
+    except Exception as ex:
+        print("Índice de galería falló:", ex)
     out.put(f"{AG}/objetos.json", json.dumps({k: {"estado": v[0], "detalle": v[1]} for k, v in res.items()}, ensure_ascii=False, indent=1).encode(), "application/json")
     sm = os.environ.get("GITHUB_STEP_SUMMARY")
     if sm:

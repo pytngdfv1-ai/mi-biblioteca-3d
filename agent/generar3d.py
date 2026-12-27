@@ -33,11 +33,14 @@ SELLO = re.compile(r"^sello\.", re.I)
 CASSETTE = re.compile(r"^cassette\.", re.I)
 SINGLES = re.compile(r"(sueltos?|singles?)", re.I)
 AG = "_agente3d"
-VERSION = "2"            # súbela para rehacer todo (cambió el diseño de los objetos)
+VERSION = "3"            # súbela para rehacer todo (v3: objetos con interior real, no huecos)
 GAL = {}                 # ruta del álbum -> entrada para galeria3d.json (la app la usa para descargar)
 MAX_DEPTH = 6
 MAX_SINGLE_TRACKS = 3
 FRAMES, COLS = 16, 4
+HD_VERSION, HD_SIZE, HD_FRAMES, HD_COLS = "1", 1024, 12, 4   # hoja HD para el súper zoom de la app
+MAX_HD = 25              # hojas HD por corrida (cada álbum son 4–6 hojas)
+HD_RESTA = MAX_HD
 LIMITE_MIN = 45
 
 
@@ -145,7 +148,7 @@ def _entrada(artista, album, single, man):
     """Lo mínimo que la app necesita para bajar los objetos de un álbum."""
     return {"artista": artista, "album": album, "tipo": "suelto" if single else "album", "huella": man.get("huella"),
             "cuadros": man.get("cuadros", FRAMES), "columnas": man.get("columnas", COLS), "objetos": man.get("objetos", {}),
-            "trasera_generada": bool(man.get("trasera_generada"))}
+            "trasera_generada": bool(man.get("trasera_generada")), "hd": man.get("hd")}
 
 
 def galeria(cloud, out, root, res, albums):
@@ -171,6 +174,7 @@ def galeria(cloud, out, root, res, albums):
 
 def hacer_album(r, out, cloud, path, files, root, st):
     """Devuelve (estado, detalle). estado: hecho | salta | espera | error | sin_portada"""
+    global HD_RESTA
     artista, album = names(path, root)
     album = clean_album(album)
     audio = [f for f in files if f.lower().endswith(AUDIO)]
@@ -211,14 +215,17 @@ def hacer_album(r, out, cloud, path, files, root, st):
     shell_b = cloud.get(f"{path}/{nombre_shell}") if nombre_shell else b""
     huella = sha(VERSION, imagen.huella_img(imagen.abrir(front_b, 256)), imagen.huella_img(imagen.abrir(back_b, 256)) if back_b else b"", imagen.huella_img(imagen.abrir(sello_b, 256)) if sello_b else b"", imagen.huella_img(imagen.abrir(shell_b, 256)) if shell_b else b"", titulo, artista, anio or "", "|".join(temas), ",".join(objetos))
 
+    solo_hd, old_man = False, None
     man_path = f"{path}/objeto3d.json"
     if not os.environ.get("FORCE") == "true" and "objeto3d.json" in files:
         try:
             old = json.loads(cloud.get(man_path))
             if old.get("huella") == huella:
-                GAL[path] = _entrada(artista, album, single, old)
                 espera = (not tiene_back and not single)
-                return ("espera" if espera else "salta"), "ya estaba hecho"
+                if (old.get("hd") or {}).get("version") == HD_VERSION or HD_RESTA <= 0:
+                    GAL[path] = _entrada(artista, album, single, old)
+                    return ("espera" if espera else "salta"), "ya estaba hecho"
+                solo_hd, old_man = True, old      # falta la hoja HD: solo se hace esa
         except Exception:
             pass
 
@@ -232,17 +239,32 @@ def hacer_album(r, out, cloud, path, files, root, st):
     label_url = data_url(imagen.jpeg(imagen.abrir(sello_b, 600))) if sello_b else None
     shell_url = data_url(imagen.jpeg(imagen.abrir(shell_b, 900))) if shell_b else None
 
-    manifest = {"version": int(VERSION), "huella": huella, "generado": now().isoformat(), "cuadros": FRAMES,
-                "columnas": COLS, "tamano": 300, "trasera_generada": not tiene_back, "objetos": {}}
-    for obj in objetos:
-        for estado in ("cerrado", "abierto"):
-            sh = r.sheet(kind=obj, state=estado, front=f_url, back=b_url, label=label_url, shell=shell_url,
-                         accent=accent, title=titulo, frames=FRAMES, cols=COLS)
-            nombre = f"objeto3d-{'cassette' if obj == 'k7' else obj}-{estado}.webp"
-            out.put(f"{path}/{nombre}", webp(sh), "image/webp")
-            manifest["objetos"].setdefault("cassette" if obj == "k7" else obj, {})[estado] = nombre
+    manifest = old_man if solo_hd else {"version": int(VERSION), "huella": huella, "generado": now().isoformat(), "cuadros": FRAMES,
+                                        "columnas": COLS, "tamano": 300, "trasera_generada": not tiene_back, "objetos": {}}
+    def hoja(obj, estado, **extra):
+        return r.sheet(kind=obj, state=estado, front=f_url, back=b_url, label=label_url, shell=shell_url,
+                       accent=accent, title=titulo, **extra)
+    if not solo_hd:
+        for obj in objetos:
+            for estado in ("cerrado", "abierto"):
+                sh = hoja(obj, estado, frames=FRAMES, cols=COLS)
+                nombre = f"objeto3d-{'cassette' if obj == 'k7' else obj}-{estado}.webp"
+                out.put(f"{path}/{nombre}", webp(sh), "image/webp")
+                manifest["objetos"].setdefault("cassette" if obj == "k7" else obj, {})[estado] = nombre
+    if HD_RESTA > 0:
+        HD_RESTA -= 1
+        hd = {"version": HD_VERSION, "cuadros": HD_FRAMES, "columnas": HD_COLS, "tamano": HD_SIZE, "objetos": {}}
+        for obj in objetos:
+            for estado in ("cerrado", "abierto"):
+                sh = hoja(obj, estado, frames=HD_FRAMES, cols=HD_COLS, size=HD_SIZE)
+                nombre = f"objeto3d-{'cassette' if obj == 'k7' else obj}-{estado}-hd.webp"
+                out.put(f"{path}/{nombre}", webp(sh, 70), "image/webp")
+                hd["objetos"].setdefault("cassette" if obj == "k7" else obj, {})[estado] = nombre
+        manifest["hd"] = hd
     out.put(man_path, json.dumps(manifest, ensure_ascii=False, indent=1).encode(), "application/json")
     GAL[path] = _entrada(artista, album, single, manifest)
+    if solo_hd:
+        return ("espera" if (not tiene_back and not single) else "salta"), "HD añadido"
     espera = (not tiene_back and not single)
     return ("espera" if espera else "hecho"), ", ".join(objetos) + f" · {len(audio)} temas" + (" · suelto" if single else "") + (" · con contraportada" if tiene_back else "")
 
@@ -273,6 +295,8 @@ def run_cloud(cfg, maxn, dry, r):
     global AG
     AG = f"{root}/_agente3d"   # dentro de la carpeta de música, donde la app lo busca
     out = Salida(cloud, dry)
+    global HD_RESTA
+    HD_RESTA = MAX_HD
     albums = scan(cloud, root)
     print(f"[{cfg['name']}] {len(albums)} álbumes")
     estado_p = f"{AG}/estado.json"

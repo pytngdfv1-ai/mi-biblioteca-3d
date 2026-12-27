@@ -30,7 +30,7 @@ class Renderer:
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.pw = sync_playwright().start()
         self.br = self.pw.chromium.launch(args=["--use-gl=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
-        self.pg = self.br.new_page(viewport={"width": 300, "height": 300})
+        self.pg = self.br.new_page(viewport={"width": 800, "height": 800})
         self.pg.goto(f"http://127.0.0.1:{self.srv.server_port}/render/render.html")
         self.pg.wait_for_function("window.ready === true", timeout=60000)
 

@@ -6,7 +6,7 @@
 import * as T from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-const S = 300;                       // tamaño de cada cuadro
+let S = 300;                         // tamaño de cada cuadro (300 normal, 768 en HD)
 const renderer = new T.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(1);
 renderer.setSize(S, S);
@@ -35,7 +35,7 @@ function canvasTex(w, h, draw) {
   draw(c.getContext('2d'), w, h);
   const t = new T.CanvasTexture(c);
   t.colorSpace = T.SRGBColorSpace;
-  t.anisotropy = 4;
+  t.anisotropy = 8;
   return t;
 }
 
@@ -70,6 +70,23 @@ function discTexture(labelImg, accent) {
   });
 }
 
+// Relieve de los surcos (mapa de altura en grises): surcos finos, bandas lisas entre temas, borde y etiqueta
+function discBump() {
+  return canvasTex(1024, 1024, (g, w, h) => {
+    const cx = w / 2, cy = h / 2;
+    g.fillStyle = '#808080'; g.fillRect(0, 0, w, h);
+    for (let r = cx * 0.36; r < cx * 0.97; r += 1.7) {
+      g.strokeStyle = `rgba(${Math.sin(r * 1.9) > 0 ? '255,255,255' : '0,0,0'},.35)`;
+      g.lineWidth = 0.9; g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke();
+    }
+    for (const k of [0.5, 0.68, 0.83]) {       // bandas lisas entre temas
+      g.strokeStyle = '#808080'; g.lineWidth = 7; g.beginPath(); g.arc(cx, cy, cx * k, 0, 7); g.stroke();
+    }
+    g.strokeStyle = '#e0e0e0'; g.lineWidth = 8; g.beginPath(); g.arc(cx, cy, cx * 0.985, 0, 7); g.stroke();  // borde
+    g.fillStyle = '#808080'; g.beginPath(); g.arc(cx, cy, cx * 0.34, 0, 7); g.fill();                       // etiqueta lisa
+  });
+}
+
 // Cassette visto desde arriba: etiqueta, ventana y ruedas
 function cassetteTexture(shellImg, accent, title) {
   return canvasTex(1024, 656, (g, w, h) => {
@@ -82,11 +99,8 @@ function cassetteTexture(shellImg, accent, title) {
     g.fillStyle = 'rgba(255,255,255,.88)'; g.fillRect(60, 60, w - 120, h * 0.34);
     g.fillStyle = '#111'; g.font = 'bold 44px sans-serif'; g.textBaseline = 'middle';
     g.fillText((title || '').slice(0, 26), 84, 60 + h * 0.17);
-    g.fillStyle = '#0a0a0c'; g.beginPath(); g.roundRect(w * 0.26, h * 0.56, w * 0.48, h * 0.2, 40); g.fill();
-    for (const x of [0.36, 0.64]) {
-      g.fillStyle = '#d9d9d9'; g.beginPath(); g.arc(w * x, h * 0.66, 34, 0, 7); g.fill();
-      g.fillStyle = '#222'; g.beginPath(); g.arc(w * x, h * 0.66, 15, 0, 7); g.fill();
-    }
+    g.save(); g.globalCompositeOperation = 'destination-out';          // ventana abierta: se ve el interior real
+    g.beginPath(); g.roundRect(w * 0.26, h * 0.56, w * 0.48, h * 0.2, 40); g.fill(); g.restore();
     g.fillStyle = '#2a2a2e'; g.beginPath(); g.roundRect(w * 0.18, h * 0.84, w * 0.64, h * 0.1, 18); g.fill();
   });
 }
@@ -95,36 +109,90 @@ const paper = (c = 0xd9d4c8) => new T.MeshStandardMaterial({ color: c, roughness
 const imgOf = async (src) => src ? await new Promise((res) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => res(null); i.src = src; }) : null;
 
 // ---------- construcción de objetos ----------
-function sleeve(W, H, front, back, thick = 0.035) {
-  const geo = new T.BoxGeometry(W, H, thick);
-  const edge = paper(0x1c1c1f);
-  const mats = [edge, edge, edge, edge,
-    new T.MeshStandardMaterial({ map: front, roughness: 0.55, metalness: 0.02 }),
-    new T.MeshStandardMaterial({ map: back, roughness: 0.55, metalness: 0.02 })];
-  const m = new T.Mesh(geo, mats);
-  m.castShadow = true; m.receiveShadow = true;
-  return m;
-}
+const metalM = (c = 0x9aa0aa) => new T.MeshStandardMaterial({ color: c, roughness: 0.3, metalness: 0.9 });
+const darkM = (c = 0x141416) => new T.MeshStandardMaterial({ color: c, roughness: 0.5, metalness: 0.1 });
+function shadowed(m) { m.castShadow = true; m.receiveShadow = true; return m; }
 
-function disc(R, tex) {
+// Funda de LP hueca: tapa y trasera, lomo y base; abierta por arriba. Papel interior y el disco adentro.
+function sleeve(W, H, front, back, discR, discTex, bumpTex, withDisc = true) {
   const g = new T.Group();
-  const geo = new T.CylinderGeometry(R, R, 0.012, 96);
-  const black = new T.MeshStandardMaterial({ color: 0x0c0c0e, roughness: 0.35, metalness: 0.35 });
-  const top = new T.MeshStandardMaterial({ map: tex, roughness: 0.3, metalness: 0.4 });
-  const m = new T.Mesh(geo, [black, top, top]);
-  m.castShadow = true; m.receiveShadow = true;
-  g.add(m);
+  const t = 0.04, p = 0.004;
+  const edge = paper(0x1c1c1f), inner = new T.MeshStandardMaterial({ color: 0xe9e4d6, roughness: 0.9 });
+  const art = (map) => new T.MeshStandardMaterial({ map, roughness: 0.55, metalness: 0.02 });
+  const fr = shadowed(new T.Mesh(new T.BoxGeometry(W, H, p), [edge, edge, edge, edge, art(front), inner]));
+  fr.position.z = t / 2 - p / 2;
+  const bk = shadowed(new T.Mesh(new T.BoxGeometry(W, H, p), [edge, edge, edge, edge, inner, art(back)]));
+  bk.position.z = -t / 2 + p / 2;
+  const spine = shadowed(new T.Mesh(new T.BoxGeometry(p * 1.2, H, t), [edge, edge, edge, edge, edge, edge]));
+  spine.position.x = -W / 2 + p * 0.6;
+  const base = shadowed(new T.Mesh(new T.BoxGeometry(W, p * 1.2, t), [edge, edge, edge, edge, edge, edge]));
+  base.position.y = -H / 2 + p * 0.6;
+  const side = shadowed(new T.Mesh(new T.BoxGeometry(p * 1.2, H, t), [edge, edge, edge, edge, edge, edge]));
+  side.position.x = W / 2 - p * 0.6;
+  g.add(fr, bk, spine, base, side);
+  // funda interior de papel (con el borde superior a la vista)
+  const ps = shadowed(new T.Mesh(new T.BoxGeometry(W * 0.96, H * 0.97, 0.012), inner));
+  ps.position.set(0.0, -H * 0.01, 0);
+  g.add(ps);
+  if (withDisc) {
+    const d = disc(discR, discTex, bumpTex);
+    d.rotation.x = Math.PI / 2;           // de pie, dentro de la funda
+    d.position.set(0, -H / 2 + discR + 0.01 + H * 0.06, 0);   // sobresale un poco por arriba
+    g.add(d);
+  }
   return g;
 }
 
+// Disco con espesor, borde elevado, surcos en relieve, etiqueta y agujero
+function disc(R, tex, bump) {
+  const g = new T.Group();
+  const geo = new T.CylinderGeometry(R, R, 0.014, 128);
+  const black = new T.MeshStandardMaterial({ color: 0x0c0c0e, roughness: 0.3, metalness: 0.45 });
+  const top = new T.MeshStandardMaterial({ map: tex, bumpMap: bump || null, bumpScale: 1.2, roughness: 0.28, metalness: 0.45 });
+  const m = new T.Mesh(geo, [black, top, top]);
+  shadowed(m); g.add(m);
+  for (const s of [1, -1]) {                       // borde elevado
+    const rim = new T.Mesh(new T.TorusGeometry(R * 0.985, 0.0035, 10, 128), black);
+    rim.rotation.x = Math.PI / 2; rim.position.y = s * 0.0075; g.add(rim);
+  }
+  const hole = new T.Mesh(new T.CylinderGeometry(R * 0.022, R * 0.022, 0.0152, 24), new T.MeshStandardMaterial({ color: 0x050506, roughness: 0.9 }));
+  g.add(hole);
+  return g;
+}
+
+// Cassette real: carcasa abajo/arriba, paredes, ruedas con dientes, cinta enrollada, rodillos, almohadilla y tornillos
 function cassetteBody(W, D, tex) {
   const g = new T.Group();
-  const H = 0.055;
-  const side = new T.MeshStandardMaterial({ color: 0x1b1b1e, roughness: 0.4, metalness: 0.1 });
-  const top = new T.MeshStandardMaterial({ map: tex, roughness: 0.35, metalness: 0.05 });
-  const m = new T.Mesh(new T.BoxGeometry(W, H, D), [side, side, top, top, side, side]);
-  m.castShadow = true; m.receiveShadow = true;
-  g.add(m);
+  const H = 0.07, w = 0.012;
+  const shell = new T.MeshStandardMaterial({ color: 0x1b1b1e, roughness: 0.38, metalness: 0.1 });
+  const topM = new T.MeshStandardMaterial({ map: tex, roughness: 0.35, metalness: 0.05, alphaTest: 0.5, side: T.DoubleSide });
+  const floor = shadowed(new T.Mesh(new T.BoxGeometry(W, w, D), shell)); floor.position.y = -H / 2 + w / 2; g.add(floor);
+  const top = new T.Mesh(new T.PlaneGeometry(W, D), topM); top.rotation.x = -Math.PI / 2; top.position.y = H / 2; top.castShadow = true; g.add(top);
+  for (const [sx, sz, lx, lz] of [[W, w, 0, D / 2 - w / 2], [W, w, 0, -D / 2 + w / 2], [w, D, W / 2 - w / 2, 0], [w, D, -W / 2 + w / 2, 0]]) {
+    const wall = shadowed(new T.Mesh(new T.BoxGeometry(sx, H, sz), shell)); wall.position.set(lx, 0, lz); g.add(wall);
+  }
+  const cz = 0.067, rx = W * 0.14;                 // posición de las ruedas (coincide con la ventana)
+  const tapeM = new T.MeshStandardMaterial({ color: 0x3a2412, roughness: 0.25, metalness: 0.35 });
+  for (const [s, pr] of [[-1, 0.047], [1, 0.034]]) {
+    const pack = new T.Mesh(new T.CylinderGeometry(pr, pr, 0.026, 48), tapeM);
+    pack.position.set(s * rx, -0.004, cz); g.add(pack);
+    const hub = new T.Mesh(new T.CylinderGeometry(0.0235, 0.0235, 0.03, 6), new T.MeshStandardMaterial({ color: 0xe8e8e8, roughness: 0.4 }));
+    hub.position.set(s * rx, -0.004, cz); g.add(hub);
+    const core = new T.Mesh(new T.CylinderGeometry(0.014, 0.014, 0.032, 6), darkM(0x0a0a0c));
+    core.position.set(s * rx, -0.004, cz); g.add(core);
+  }
+  const span = new T.Mesh(new T.BoxGeometry(rx * 2, 0.0028, 0.0045), tapeM);   // cinta tendida entre las ruedas
+  span.position.set(0, -0.004, cz + 0.043); g.add(span);
+  for (const x of [-W * 0.3, W * 0.3]) {           // rodillos guía
+    const r = new T.Mesh(new T.CylinderGeometry(0.0055, 0.0055, 0.03, 16), metalM());
+    r.position.set(x, -0.004, D / 2 - 0.034); g.add(r);
+  }
+  const pad = new T.Mesh(new T.BoxGeometry(0.045, 0.02, 0.012), new T.MeshStandardMaterial({ color: 0xb8a97c, roughness: 0.9 }));
+  pad.position.set(0, -0.004, D / 2 - 0.03); g.add(pad);
+  for (const [x, z] of [[-W * 0.44, -D * 0.4], [W * 0.44, -D * 0.4], [-W * 0.44, D * 0.4], [W * 0.44, D * 0.4], [0, -D * 0.4]]) {   // tornillos
+    const sc = new T.Mesh(new T.CylinderGeometry(0.0075, 0.0075, 0.004, 14), metalM(0xbdc3cc));
+    sc.position.set(x, H / 2 + 0.0015, z); g.add(sc);
+  }
   return g;
 }
 
@@ -151,6 +219,28 @@ function jewelCase(front, back, openAngle, cs) {
     rail.position.set(s * (W / 2 - 0.007), 0, 0);
     tray.add(rail);
   }
+  // Interior de la bandeja: soportes de las ruedas, nervaduras y clips, y el lomo con el título
+  const hubM = new T.MeshStandardMaterial({ color: 0xd8dde4, roughness: 0.4, metalness: 0.2 });
+  for (const x of [-0.14, 0.14]) {
+    const hubC = new T.Mesh(new T.CylinderGeometry(0.05, 0.05, 0.02, 6), hubM);
+    hubC.rotation.x = Math.PI / 2; hubC.position.set(x, -H * 0.18, -D / 2 + 0.016); tray.add(hubC);
+    const pin = new T.Mesh(new T.CylinderGeometry(0.018, 0.018, 0.026, 12), hubM);
+    pin.rotation.x = Math.PI / 2; pin.position.set(x, -H * 0.18, -D / 2 + 0.024); tray.add(pin);
+  }
+  for (const y of [-H * 0.42, H * 0.34]) for (const x of [-W * 0.38, W * 0.38]) {
+    const clip = new T.Mesh(new T.BoxGeometry(0.04, 0.06, 0.03), clear()); clip.position.set(x, y, -D / 2 + 0.03); tray.add(clip);
+  }
+  for (const y of [-H * 0.12, H * 0.1]) {
+    const rib = new T.Mesh(new T.BoxGeometry(W * 0.9, 0.006, 0.016), clear()); rib.position.set(0, y, -D / 2 + 0.014); tray.add(rib);
+  }
+  const spineTex = canvasTex(256, 1024, (g, w, h) => {
+    g.fillStyle = '#16161a'; g.fillRect(0, 0, w, h);
+    g.save(); g.translate(w / 2, h / 2); g.rotate(-Math.PI / 2);
+    g.fillStyle = '#e8e8ea'; g.font = 'bold 66px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(((cs && cs.title) || 'CASSETTE').slice(0, 20), 0, 0); g.restore();
+  });
+  const spineM = new T.Mesh(new T.BoxGeometry(0.028, H, D), [new T.MeshStandardMaterial({ map: spineTex, roughness: 0.5 }), darkM(0x16161a), darkM(0x16161a), darkM(0x16161a), darkM(0x16161a), darkM(0x16161a)]);
+  spineM.position.set(-W / 2 - 0.01, 0, 0); tray.add(spineM);
   const lid = new T.Group();
   const lidPlane = new T.Mesh(new T.BoxGeometry(W, H, 0.01), clear());
   lidPlane.position.set(W / 2, 0, 0);
@@ -185,22 +275,25 @@ async function build(o) {
 
   if (o.kind === 'lp' || o.kind === '7') {
     const W = 1.0 * scale, H = 1.0 * scale;
-    const sl = sleeve(W, H, front, back);
     const R = 0.485 * scale;
-    const d = disc(R, discTexture(label, o.accent));
+    const dTex = discTexture(label, o.accent), bump = discBump();
     if (!open) {
-      root.add(sl);
+      root.add(sleeve(W, H, front, back, R, dTex, bump, true));      // funda hueca con el disco adentro
       floorY = -H / 2;
     } else {
+      const sl = sleeve(W, H, front, back, R, dTex, bump, false);
       sl.position.set(-0.45 * scale, 0, 0);
       root.add(sl);
-      d.position.set(0.42 * scale, -H / 2 + 0.01, 0.62 * scale);   // descansando en el suelo, junto a la funda
-      d.rotation.x = 0;
+      const ps = new T.Mesh(new T.BoxGeometry(W * 0.96, 0.004, H * 0.97), new T.MeshStandardMaterial({ color: 0xe9e4d6, roughness: 0.9 }));
+      ps.position.set(0.30 * scale, -H / 2 + 0.003, 0.5 * scale); ps.receiveShadow = true; ps.castShadow = true;   // funda interior de papel en el suelo
+      root.add(ps);
+      const d = disc(R, dTex, bump);
+      d.position.set(0.42 * scale, -H / 2 + 0.012, 0.62 * scale);   // el disco sale de su funda de papel
       root.add(d);
       floorY = -H / 2;
     }
   } else {
-    const cs = jewelCase(front, back, open ? 1.75 : 0, 1);
+    const cs = jewelCase(front, back, open ? 1.75 : 0, { title: o.title });
     cs.userData.W; root.add(cs);
     if (open) {
       const cb = cassetteBody(0.66, 0.42, cassetteTexture(shell, o.accent, o.title));
@@ -216,7 +309,7 @@ async function build(o) {
   scene.add(ground);
 
   const cam = new T.PerspectiveCamera(28, 1, 0.1, 50);
-  const dist = (open ? (o.kind === 'k7' ? 5.0 : 5.6) : 3.9) * (o.kind === '7' ? 0.72 : 1);
+  const dist = (open ? (o.kind === 'k7' ? (S > 400 ? 4.3 : 5.0) : 5.6) : 3.9) * (o.kind === '7' ? 0.72 : 1);
   const elev = (o.elev ?? 14) * Math.PI / 180;
   cam.position.set(0, Math.sin(elev) * dist, Math.cos(elev) * dist);
   cam.lookAt(0, o.kind === 'k7' ? 0 : -0.02, 0);
@@ -224,6 +317,8 @@ async function build(o) {
 }
 
 window.renderSheet = async (o) => {
+  S = o.size || 300;
+  renderer.setSize(S, S);
   const { scene, root, cam } = await build(o);
   const N = o.frames || 16, cols = o.cols || 4, rows = Math.ceil(N / cols);
   const sheet = document.createElement('canvas');
